@@ -702,7 +702,13 @@ kbd {
 }
 .app--atmosphere
   .status-bar
-  > :not(.status-bar__mode, .status-bar__accept, .status-bar__cancel, .status-bar__save-name) {
+  > :not(
+    .status-bar__mode,
+    .status-bar__accept,
+    .status-bar__cancel,
+    .status-bar__save-name,
+    .status-bar__activity
+  ) {
   flex-shrink: 1;
   min-width: 0;
   overflow: hidden;

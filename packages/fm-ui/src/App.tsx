@@ -9,8 +9,9 @@ import {
   pickerFromSearch,
 } from "@symmetria/fm-core/windowUrl";
 import { FinderOverlay } from "@symmetria/fm-search/ui";
-import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { ActionMenu } from "./actionMenu/ActionMenu.tsx";
+import { FileActivity } from "./actionMenu/FileActivity.tsx";
 import { menuTarget } from "./actionMenu/target.ts";
 import { useActionMenu } from "./actionMenu/useActionMenu.ts";
 import { createFileManagerIo, defaultFileManagerIo } from "./bridge.ts";
@@ -545,6 +546,7 @@ function FileManagerPanel(props: AppProps) {
               flash={flash.chrome}
               transient={transientOf(tabs, ops, modes, tree.root)}
               mode={barModeOf(context, flash.active)}
+              activity={<FileActivity archive={menu.desktop.archive} opening={ops.opening} />}
             />
             <OpsModals
               modal={ops.modal}
@@ -793,7 +795,11 @@ function browsingContext(
 }
 
 function useProjectViews(tabs: Tabs) {
-  const tree = useTreeMode(tabs);
+  const activeTree = useRef<{ isTree: boolean; refresh: (() => void) | undefined }>({
+    isTree: false,
+    refresh: undefined,
+  });
+  const tree = useTreeMode(tabs, activeTree);
   const overview = useOverviewMode(
     tabs.pane.path,
     tabs.showHidden,
@@ -803,6 +809,12 @@ function useProjectViews(tabs: Tabs) {
     tree.root,
     { tab: tree.id, reveal: tree.reveal, exit: tree.close },
   );
+  useLayoutEffect(() => {
+    activeTree.current = {
+      isTree: tree.root !== null && overview.root === null,
+      refresh: overview.treeModel.refresh,
+    };
+  }, [tree.root, overview.root, overview.treeModel.refresh]);
   return { tree, overview };
 }
 

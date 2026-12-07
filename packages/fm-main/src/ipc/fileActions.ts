@@ -8,6 +8,16 @@ import type { FileActionService } from "../fileActions/service.ts";
 import { REQUEST_CHANNELS } from "./channels.ts";
 import type { IpcSurface, SenderHandle } from "./register.ts";
 
+function releaseJob(
+  jobs: Map<SenderHandle, Map<string, AbortController>>,
+  sender: SenderHandle,
+  owned: Map<string, AbortController>,
+  id: string,
+): void {
+  owned.delete(id);
+  if (!owned.size && jobs.get(sender) === owned) jobs.delete(sender);
+}
+
 export function registerFileActions(ipc: IpcSurface, service: FileActionService | undefined) {
   const jobs = new Map<SenderHandle, Map<string, AbortController>>();
   ipc.handle(REQUEST_CHANNELS.fileActionInspect, async (raw): Promise<IpcReply> => {
@@ -38,8 +48,7 @@ export function registerFileActions(ipc: IpcSurface, service: FileActionService 
     } catch (cause) {
       return failure(controller.signal.aborted ? "cancelled" : "write_failed", String(cause));
     } finally {
-      owned.delete(decoded.value.id);
-      if (!owned.size) jobs.delete(sender);
+      releaseJob(jobs, sender, owned, decoded.value.id);
     }
   });
   ipc.handle(REQUEST_CHANNELS.fileActionCancel, async (raw, sender): Promise<IpcReply> => {

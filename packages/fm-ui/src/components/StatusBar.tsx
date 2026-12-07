@@ -11,6 +11,7 @@ export type RenderMode = "rendered" | "source";
 
 export interface StatusBarProps {
   readonly summary?: ReactNode;
+  readonly activity?: ReactNode;
   /** What the mode pill says. Absent means `normal`. */
   readonly mode?: BarMode;
   /**
@@ -87,6 +88,7 @@ export function StatusBar({
   flash = null,
   transient,
   summary,
+  activity,
   mode = "normal",
 }: StatusBarProps) {
   return (
@@ -105,17 +107,7 @@ export function StatusBar({
               {picker.acceptLabel}
             </button>
           )}
-          {picker?.saveMode === true ? (
-            <input
-              type="text"
-              data-testid="picker-save-name"
-              className="status-bar__save-name"
-              ref={picker.saveNameRef}
-              value={picker.saveName}
-              aria-label="File name"
-              onChange={(event) => picker.setSaveName(event.target.value)}
-            />
-          ) : null}
+          <PickerSaveName picker={picker} />
           <BarContent
             entryCount={entryCount}
             selectedCount={selectedCount}
@@ -141,7 +133,23 @@ export function StatusBar({
       ) : (
         <SearchField {...search} />
       )}
+      {activity}
     </footer>
+  );
+}
+
+function PickerSaveName({ picker }: { readonly picker: PickerChrome | null }) {
+  if (!picker?.saveMode) return null;
+  return (
+    <input
+      type="text"
+      data-testid="picker-save-name"
+      className="status-bar__save-name"
+      ref={picker.saveNameRef}
+      value={picker.saveName}
+      aria-label="File name"
+      onChange={(event) => picker.setSaveName(event.target.value)}
+    />
   );
 }
 

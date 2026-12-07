@@ -19,6 +19,7 @@ export interface FileOps {
   readonly clipboard: Clipboard | null;
   readonly progress: ReturnType<typeof useTransfers>["progress"];
   readonly message: string | null;
+  readonly opening: boolean;
   captureTarget(): OperationTarget;
   closeModal(): void;
   clearMessage(): void;
@@ -50,6 +51,7 @@ export interface FileOps {
 export function useFileOps(tabs: Tabs, viewKey = "miller"): FileOps {
   const { openPath, copyToClipboard: sendToClipboard } = useFileManagerIo();
   const [message, setMessage] = useState<string | null>(null);
+  const [openingCount, setOpeningCount] = useState(0);
   const target = usePaneTarget(tabs, viewKey);
   const dialogs = useOperationDialogs(setMessage);
   const transfers = useTransfers(dialogs, setMessage);
@@ -58,7 +60,10 @@ export function useFileOps(tabs: Tabs, viewKey = "miller"): FileOps {
     if (isFailure(reply)) setMessage(reply.error.message);
   }, []);
   const openOne = (path: string) => {
-    void report(openPath(path));
+    setOpeningCount((count) => count + 1);
+    void report(openPath(path))
+      .catch((cause: unknown) => setMessage(String(cause)))
+      .finally(() => setOpeningCount((count) => count - 1));
   };
   const take = (mode: TransferMode, source: OperationTarget) => {
     if (source.paths.length === 0) return;
@@ -73,6 +78,7 @@ export function useFileOps(tabs: Tabs, viewKey = "miller"): FileOps {
     clipboard: transfers.clipboard,
     progress: transfers.progress,
     message,
+    opening: openingCount > 0,
     closeModal: dialogs.close,
     clearMessage: () => setMessage(null),
     yank: (source = target) => take("copy", source),

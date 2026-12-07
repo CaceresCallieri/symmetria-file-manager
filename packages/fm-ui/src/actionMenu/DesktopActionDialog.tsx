@@ -89,6 +89,8 @@ function ActionDialog({
   const title =
     Object.entries(titles).find(([action]) => action === dialog.action)?.[1] ?? "File Action";
   const readonly = dialog.action === "properties" || dialog.message !== null;
+  const archive = ["extract-here", "extract-to", "compress"].includes(dialog.action);
+  const archiveBusy = archive && desktop.archive.activity?.status === "running";
   const confirm = () => {
     if (readonly) desktop.close();
     else void desktop.confirm(form.options);
@@ -97,8 +99,8 @@ function ActionDialog({
     <Dialog
       title={title}
       testId="desktop-action-dialog"
-      confirmLabel={readonly ? "Close" : dialog.busy ? "Working…" : "Confirm"}
-      confirmDisabled={dialog.busy || (!readonly && unavailable(dialog, form))}
+      confirmLabel={confirmText(readonly, dialog.busy, archive)}
+      confirmDisabled={confirmUnavailable(dialog, form, readonly, archiveBusy)}
       busy={dialog.busy}
       onCancel={desktop.close}
       onConfirm={confirm}
@@ -106,15 +108,22 @@ function ActionDialog({
       <div className="desktop-action-fields" ref={focus}>
         <p className="dialog__hint">{dialog.target.paths.join("\n")}</p>
         <ActionFields dialog={dialog} form={form} />
+        {archiveBusy ? <p role="status">An archive operation is already running.</p> : null}
         <ActionStatus dialog={dialog} />
       </div>
     </Dialog>
   );
 }
+function confirmText(readonly: boolean, busy: boolean, archive: boolean): string {
+  if (readonly) return "Close";
+  if (busy) return "Working…";
+  return archive ? "Run in background" : "Confirm";
+}
+
 function ActionStatus({ dialog }: { readonly dialog: DesktopDialog }) {
   return (
     <>
-      {dialog.busy ? <p role="status">Working… Cancel stops archive work.</p> : null}
+      {dialog.busy ? <p role="status">Working…</p> : null}
       {dialog.error ? <p role="alert">{dialog.error}</p> : null}
       {dialog.message ? <p role="status">{dialog.message}</p> : null}
     </>
@@ -293,8 +302,7 @@ function ArchiveFields({ dialog, form }: FieldsProps) {
         {compressing
           ? "Create a new archive. Existing destinations are preserved."
           : "Create a new folder named after each archive. Existing folders are preserved."}{" "}
-        Archive limit: 1 GiB, 20,000 entries, 2 minutes. Cancel stops the current job. Completed
-        outputs remain.
+        You can keep browsing while it runs.
       </p>
     </>
   );
@@ -302,6 +310,17 @@ function ArchiveFields({ dialog, form }: FieldsProps) {
 function runnerChoice(value: string): LaunchKind {
   return value === "bottles" ? "bottles" : value === "lutris" ? "lutris" : "wine";
 }
+function confirmUnavailable(
+  dialog: DesktopDialog,
+  form: ActionForm,
+  readonly: boolean,
+  archiveBusy: boolean,
+): boolean {
+  if (archiveBusy || dialog.busy) return true;
+  if (readonly) return false;
+  return unavailable(dialog, form);
+}
+
 function unavailable(dialog: DesktopDialog, form: ActionForm): boolean {
   if (dialog.action === "open-with") return form.choice === "";
   if (dialog.action === "run-with") return form.runner === "bottles" && form.bottle === "";

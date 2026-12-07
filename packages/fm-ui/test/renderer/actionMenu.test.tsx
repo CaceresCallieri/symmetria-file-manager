@@ -3,6 +3,7 @@ import type { ActionInspection, ActionRequest } from "@symmetria/fm-core/fileAct
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { App } from "../../src/App.tsx";
+import { deferred } from "./deferred.ts";
 import { cursorIn, installBridge, namesIn } from "./support.ts";
 import { installTreeBridge, treeEntry } from "./tree-support.ts";
 
@@ -185,7 +186,14 @@ describe("file action menu", () => {
 });
 
 function desktopBridge() {
-  installTreeBridge([treeEntry("setup.sh"), treeEntry("game.exe"), treeEntry("bundle.zip")]);
+  return desktopTreeBridge().calls;
+}
+function desktopTreeBridge() {
+  const tree = installTreeBridge([
+    treeEntry("setup.sh"),
+    treeEntry("game.exe"),
+    treeEntry("bundle.zip"),
+  ]);
   const calls: ActionRequest[] = [];
   const inspection = (paths: readonly string[]): ActionInspection => ({
     entries: paths.map((path) => ({
@@ -214,7 +222,7 @@ function desktopBridge() {
       return { ok: true, value: { message: "Started", outputs: [] } };
     },
   });
-  return calls;
+  return { calls, tree };
 }
 async function desktopMenu(name: string) {
   context(name);
@@ -313,8 +321,16 @@ describe("desktop action dialogs", () => {
     await waitFor(() => expect(calls[1]?.action).toBe("lutris"));
     expect(calls[1]?.prefix).toBe("/home/jc/Games/prefix");
   });
-  it("uses archive destinations and reports backend errors without closing the dialog", async () => {
+  it("uses archive destinations and reports results after closing the dialog", async () => {
     const calls = desktopBridge();
+    const extraction = deferred();
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async (request: ActionRequest) => {
+        calls.push(request);
+        await extraction.promise;
+        return { ok: true, value: { message: "Extracted", outputs: ["/home/jc/empty/bundle"] } };
+      },
+    });
     await mount();
     await desktopMenu("bundle.zip");
     key("E", { shiftKey: true });
@@ -324,8 +340,12 @@ describe("desktop action dialogs", () => {
     fireEvent.click(screen.getByTestId("dialog-confirm"));
     await waitFor(() => expect(calls[0]?.action).toBe("extract"));
     expect(calls[0]?.destination).toBe("/home/jc/empty");
-    await waitFor(() => expect(screen.getByTestId("dialog-confirm").textContent).toBe("Close"));
-    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const stop = screen.getByRole("button", { name: "Stop extracting bundle.zip" });
+    expect(screen.getByTestId("status-bar").contains(stop)).toBe(true);
+    extraction.resolve();
+    await waitFor(() => expect(stop.isConnected).toBe(false));
+    expect(screen.queryByText("Extraction complete")).toBeNull();
     await desktopMenu("notes.txt");
     key("c");
     fireEvent.change(screen.getByLabelText("Format"), { target: { value: "tar.gz" } });
@@ -339,8 +359,233 @@ describe("desktop action dialogs", () => {
       }),
     });
     fireEvent.click(screen.getByTestId("dialog-confirm"));
-    await screen.findByRole("alert");
-    expect(screen.getByRole("dialog").textContent).toContain("Destination already exists");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const bar = within(screen.getByTestId("status-bar"));
+    expect((await bar.findByRole("alert")).textContent).toContain("Destination already exists");
+    fireEvent.click(bar.getByRole("button", { name: "Dismiss archive error" }));
+    expect(bar.queryByRole("alert")).toBeNull();
+  });
+  it("shows a status icon until the desktop accepts a file open", async () => {
+    const launch = deferred();
+    Object.assign(window.symmetriaFm ?? {}, {
+      open: async () => {
+        await launch.promise;
+        return { ok: true, value: null };
+      },
+    });
+    await mount();
+    context("notes.txt");
+    key("Enter", { shiftKey: true });
+    const bar = within(screen.getByTestId("status-bar"));
+    const spinner = bar.getByRole("status", { name: "Opening file" });
+    launch.resolve();
+    await waitFor(() => expect(spinner.isConnected).toBe(false));
+  });
+  it("cancels background archive work from the status bar, blocks concurrent archives, and recovers from rejections", async () => {
+    desktopBridge();
+    const first = deferred();
+    const cancelled: string[] = [];
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async () => {
+        await first.promise;
+        return { ok: false, error: { code: "cancelled", message: "Cancelled." } };
+      },
+      fileActionCancel: async (id: string) => {
+        cancelled.push(id);
+        first.resolve();
+        return { ok: true, value: null };
+      },
+    });
+    await mount();
+    await desktopMenu("bundle.zip");
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const bar = within(screen.getByTestId("status-bar"));
+    const stop = bar.getByRole("button", { name: "Stop extracting bundle.zip" });
+    await desktopMenu("bundle.zip");
+    key("e");
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "An archive operation is already running.",
+    );
+    expect((screen.getByTestId("dialog-confirm") as HTMLButtonElement).disabled).toBe(true);
+    key("Escape");
+    fireEvent.click(stop);
+    await waitFor(() => expect(cancelled.length).toBe(1));
+    await waitFor(() => expect(stop.isConnected).toBe(false));
+    expect(bar.queryByRole("alert")).toBeNull();
+
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async () => {
+        throw new Error("IPC channel closed");
+      },
+    });
+    await desktopMenu("bundle.zip");
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect((await bar.findByRole("alert")).textContent).toContain("IPC channel closed");
+    expect(bar.queryByRole("button", { name: /Stop extracting/ })).toBeNull();
+  });
+  it("cancels an active archive operation on unmount", async () => {
+    desktopBridge();
+    const pending = deferred();
+    const cancelled: string[] = [];
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async () => {
+        await pending.promise;
+        return { ok: true, value: { message: "Extracted", outputs: [] } };
+      },
+      fileActionCancel: async (id: string) => {
+        cancelled.push(id);
+        return { ok: true, value: null };
+      },
+    });
+    const rendered = render(<App startPath="/home/jc" actionMenu />);
+    await waitFor(() => expect(namesIn("column-current")).toContain("bundle.zip"));
+    await desktopMenu("bundle.zip");
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect(screen.getByRole("button", { name: "Stop extracting bundle.zip" })).toBeDefined();
+    rendered.unmount();
+    expect(cancelled.length).toBe(1);
+    pending.resolve();
+  });
+  it("shows the file-open spinner alongside an active archive operation", async () => {
+    desktopBridge();
+    const extraction = deferred();
+    const open = deferred();
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async () => {
+        await extraction.promise;
+        return { ok: true, value: { message: "Extracted", outputs: ["/home/jc/bundle"] } };
+      },
+      open: async () => {
+        await open.promise;
+        return { ok: true, value: null };
+      },
+    });
+    await mount();
+    await desktopMenu("bundle.zip");
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    context("notes.txt");
+    key("Enter", { shiftKey: true });
+    const bar = within(screen.getByTestId("status-bar"));
+    const stop = bar.getByRole("button", { name: "Stop extracting bundle.zip" });
+    const spinner = bar.getByRole("status", { name: "Opening file" });
+    expect(stop.isConnected).toBe(true);
+    expect(spinner.isConnected).toBe(true);
+    open.resolve();
+    await waitFor(() => expect(spinner.isConnected).toBe(false));
+    expect(stop.isConnected).toBe(true);
+    extraction.resolve();
+    await waitFor(() => expect(stop.isConnected).toBe(false));
+  });
+  it("clears archive state when the panel bridge prop is replaced", async () => {
+    desktopBridge();
+    const firstPending = deferred();
+    const secondPending = deferred();
+    const firstCancelled: string[] = [];
+    const secondCalls: ActionRequest[] = [];
+    const base = window.symmetriaFm;
+    if (!base) throw new Error("Missing base bridge");
+    const firstBridge = {
+      ...base,
+      fileActionExecute: async () => {
+        await firstPending.promise;
+        return { ok: true as const, value: { message: "Extracted", outputs: [] } };
+      },
+      fileActionCancel: async (id: string) => {
+        firstCancelled.push(id);
+        return { ok: true as const, value: null };
+      },
+    };
+    const secondBridge = {
+      ...base,
+      fileActionExecute: async (req: ActionRequest) => {
+        secondCalls.push(req);
+        await secondPending.promise;
+        return { ok: true as const, value: { message: "Extracted", outputs: [] } };
+      },
+    };
+    const rendered = render(<App startPath="/home/jc" actionMenu bridge={firstBridge} />);
+    await waitFor(() => expect(namesIn("column-current")).toContain("bundle.zip"));
+    await desktopMenu("bundle.zip");
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect(screen.getByRole("button", { name: "Stop extracting bundle.zip" })).toBeDefined();
+
+    rendered.rerender(<App startPath="/home/jc" actionMenu bridge={secondBridge} />);
+    await waitFor(() => expect(firstCancelled.length).toBe(1));
+    expect(screen.queryByRole("button", { name: /Stop extracting/ })).toBeNull();
+
+    await desktopMenu("bundle.zip");
+    key("e");
+    expect((screen.getByTestId("dialog-confirm") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    await waitFor(() => expect(secondCalls.length).toBe(1));
+    firstPending.resolve();
+    secondPending.resolve();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Stop extracting/ })).toBeNull(),
+    );
+  });
+  it("refreshes tree archive completion when active and skips refresh while overview is open", async () => {
+    const { tree: log } = desktopTreeBridge();
+    let current = deferred();
+    Object.assign(window.symmetriaFm ?? {}, {
+      fileActionExecute: async () => {
+        await current.promise;
+        log.entries.set("/home/jc", [
+          ...(log.entries.get("/home/jc") ?? []),
+          treeEntry("bundle", "directory"),
+        ]);
+        return { ok: true, value: { message: "Extracted", outputs: ["/home/jc/bundle"] } };
+      },
+    });
+    render(<App startPath="/home/jc" actionMenu />);
+    key("e", { ctrlKey: true });
+    const bundle = await screen.findByRole("treeitem", { name: "bundle.zip" });
+    fireEvent.contextMenu(bundle);
+    await screen.findByRole("menuitem", { name: /Extract Here/ });
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const callsBefore = log.overview.mock.calls.length;
+    current.resolve();
+    await waitFor(() => expect(log.overview.mock.calls.length).toBeGreaterThan(callsBefore));
+    await screen.findByRole("treeitem", { name: "bundle" });
+
+    // Start another archive in the tree, move cursor to another row, and confirm completion refreshes without stealing cursor.
+    current = deferred();
+    fireEvent.contextMenu(await screen.findByRole("treeitem", { name: "bundle.zip" }));
+    await screen.findByRole("menuitem", { name: /Extract Here/ });
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    const notesRow = await screen.findByRole("treeitem", { name: "notes.txt" });
+    fireEvent.click(notesRow);
+    await waitFor(() => expect(notesRow.getAttribute("aria-selected")).toBe("true"));
+    const callsMoved = log.overview.mock.calls.length;
+    current.resolve();
+    await waitFor(() => expect(log.overview.mock.calls.length).toBeGreaterThan(callsMoved));
+    expect(
+      (await screen.findByRole("treeitem", { name: "notes.txt" })).getAttribute("aria-selected"),
+    ).toBe("true");
+
+    // Start another archive in the tree, open overview before it completes, and confirm overview scan is not interrupted.
+    current = deferred();
+    fireEvent.contextMenu(await screen.findByRole("treeitem", { name: "bundle.zip" }));
+    await screen.findByRole("menuitem", { name: /Extract Here/ });
+    key("e");
+    fireEvent.click(screen.getByTestId("dialog-confirm"));
+    key("o", { ctrlKey: true });
+    await screen.findByRole("dialog", { name: /Overview/i });
+    const callsInOverview = log.overview.mock.calls.length;
+    current.resolve();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Stop extracting/ })).toBeNull(),
+    );
+    expect(log.overview.mock.calls.length).toBe(callsInOverview);
   });
   it("shows real metadata and keeps a desktop dialog above the menu", async () => {
     desktopBridge();

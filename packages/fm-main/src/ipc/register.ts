@@ -171,6 +171,8 @@ export interface Registry {
    * which is exactly what a picker opening and closing repeatedly depends on.
    */
   disposeSender(from: SenderHandle): void;
+  /** Cancel active desktop file actions for one sender while keeping its window state. */
+  cancelFileActions(from: SenderHandle): void;
   /**
    * How many windows this registry is currently holding resources for.
    *
@@ -805,6 +807,10 @@ export function createRegistry(ipc: IpcSurface, deps: Dependencies): Registry {
       if (held === undefined) return;
       releaseWindow(held);
       windows.delete(from);
+    },
+
+    cancelFileActions(from) {
+      fileActions.disposeSender(from);
     },
 
     trackedWindows: () => windows.size,

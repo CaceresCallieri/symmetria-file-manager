@@ -71,4 +71,67 @@ describe("owned desktop action jobs", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe("cancelled");
   });
+  it.each(["cancel", "dispose"] as const)(
+    "preserves cancellation tracking via %s for a new job started while a prior aborted job is still cleaning up",
+    async (mode) => {
+      let finishFirstCleanup = () => {};
+      const firstCleanup = new Promise<void>((resolve) => {
+        finishFirstCleanup = resolve;
+      });
+      const signals = new Map<string, AbortSignal>();
+      const service: FileActionService = {
+        inspect: async () => {
+          throw new Error("unused");
+        },
+        execute: async (req, signal) => {
+          signals.set(req.id, signal);
+          return new Promise((_, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                if (req.id === "archive-1") {
+                  void firstCleanup.then(() => reject(new Error("cancelled")));
+                } else {
+                  reject(new Error("cancelled"));
+                }
+              },
+              { once: true },
+            );
+          });
+        },
+      };
+      const h = harness(service);
+      const owner = { send() {} };
+
+      const first = h.invoke(
+        REQUEST_CHANNELS.fileActionExecute,
+        { ...request, id: "archive-1" },
+        owner,
+      );
+      h.registry.disposeSender(owner);
+      expect(signals.get("archive-1")?.aborted).toBe(true);
+
+      const second = h.invoke(
+        REQUEST_CHANNELS.fileActionExecute,
+        { ...request, id: "archive-2" },
+        owner,
+      );
+      expect(signals.get("archive-2")?.aborted).toBe(false);
+
+      // Finish job 1's cleanup AFTER job 2 has been registered for the same sender.
+      finishFirstCleanup();
+      const firstResult = await first;
+      expect(firstResult.ok).toBe(false);
+
+      if (mode === "cancel") {
+        await h.invoke(REQUEST_CHANNELS.fileActionCancel, { id: "archive-2" }, owner);
+      } else {
+        h.registry.disposeSender(owner);
+      }
+      expect(signals.get("archive-2")?.aborted).toBe(true);
+      const secondResult = await second;
+      expect(secondResult.ok).toBe(false);
+      if (!secondResult.ok) expect(secondResult.error.code).toBe("cancelled");
+    },
+  );
 });

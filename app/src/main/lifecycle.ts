@@ -33,3 +33,27 @@ export function createResidency(): Residency {
     shouldHideOnClose: () => !quitting,
   };
 }
+
+export interface ResidentWindow {
+  isDestroyed(): boolean;
+  hide(): void;
+}
+
+/** Hide the resident browse window and run its pre-hide cancellation hook. */
+export function hideResidentWindow(window: ResidentWindow, onHide: () => void): void {
+  if (window.isDestroyed()) return;
+  onHide();
+  window.hide();
+}
+
+/** Intercept native window close while resident so hiding cancels active work. */
+export function handleResidentClose(
+  residency: Residency,
+  window: ResidentWindow,
+  event: { preventDefault(): void },
+  onHide: () => void,
+): void {
+  if (!residency.shouldHideOnClose()) return;
+  event.preventDefault();
+  hideResidentWindow(window, onHide);
+}
