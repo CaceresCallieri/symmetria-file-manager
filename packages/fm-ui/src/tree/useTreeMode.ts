@@ -1,7 +1,7 @@
 import type { CursorEntry, KeyContext } from "@symmetria/fm-core/keys/types";
 import { isAncestorPath } from "@symmetria/fm-core/overview/model";
 import { cursorEntry, joinPath, parentOf } from "@symmetria/fm-core/pane";
-import { useEffect, useState } from "react";
+import { type RefObject, useEffect, useState } from "react";
 import type { OperationTarget } from "../fileOps/targets.ts";
 import { type FlashPort, useFlashPort } from "../flash/useFlashPort.ts";
 import type { OverviewModel } from "../overview/useOverview.ts";
@@ -49,7 +49,12 @@ interface TreeTab {
   generation: number;
 }
 
-export function useTreeMode(tabs: Tabs) {
+export interface ActiveTreeView {
+  readonly isTree: boolean;
+  readonly refresh: (() => void) | undefined;
+}
+
+export function useTreeMode(tabs: Tabs, activeView?: RefObject<ActiveTreeView>) {
   const flash = useFlashPort();
   const id = tabs.views[tabs.activeIndex]?.id ?? "";
   const [views, setViews] = useState<ReadonlyMap<string, TreeTab>>(new Map());
@@ -109,8 +114,11 @@ export function useTreeMode(tabs: Tabs) {
         marks,
         record,
         controller: origin,
-        isCurrent: () => owner.current === key && handler.current === origin,
-        refresh: () => model.refresh?.(),
+        isCurrent: () =>
+          owner.current === key &&
+          handler.current === origin &&
+          (activeView ? activeView.current.isTree : true),
+        refresh: () => (activeView ? activeView.current.refresh : model.refresh)?.(),
       });
     },
     port,

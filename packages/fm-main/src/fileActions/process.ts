@@ -7,17 +7,21 @@ export interface ProcessOptions {
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
+  /** Null lets a cancellable operation run until its tool exits. */
+  readonly timeoutMs?: number | null;
 }
 export interface ActionProcesses {
   find(command: string): Promise<string | null>;
   run(command: string, args: readonly string[], options?: ProcessOptions): Promise<string>;
   dispatch(command: string, args: readonly string[], options?: ProcessOptions): Promise<void>;
   start(command: string, args: readonly string[], options?: ProcessOptions): Promise<void>;
+  /** Optional free-space reader for testing; defaults to `statfs`. */
+  readonly freeBytes?: (path: string) => Promise<number>;
 }
 async function find(command: string): Promise<string | null> {
   const candidates = isAbsolute(command)
     ? [command]
-    : (process.env["PATH"] ?? "")
+    : (process.env.PATH ?? "")
         .split(delimiter)
         .filter(Boolean)
         .map((directory) => join(directory, command));
@@ -52,10 +56,13 @@ function run(
     };
     const cancel = () => fail(new Error("Cancelled."));
     options.signal?.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(
-      () => fail(new Error("The operation exceeded its time limit.")),
-      120_000,
-    );
+    const timer =
+      options.timeoutMs === null
+        ? undefined
+        : setTimeout(
+            () => fail(new Error("The operation exceeded its time limit.")),
+            options.timeoutMs ?? 120_000,
+          );
     child.stdout.on("data", (chunk: Buffer) => {
       output += chunk.toString();
       if (output.length > 2_000_000) fail(new Error("The tool returned too much output."));

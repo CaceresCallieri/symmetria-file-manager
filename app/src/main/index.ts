@@ -15,12 +15,13 @@ import { createRegistry, type Registry } from "@symmetria/fm-main/ipc/register";
 import { operations } from "@symmetria/fm-main/ops";
 import * as hostClipboard from "@symmetria/fm-main/ops/clipboard";
 import { closeAllSearchIndices, searchPool } from "@symmetria/fm-main/search";
-import { app, BrowserWindow, ipcMain, session } from "electron";
+import { app, BrowserWindow, ipcMain, Notification, session } from "electron";
+import { notifyingFileActions } from "./archiveNotifications.ts";
 import { externalOpenFor, isDirectoryOnDisk } from "./externalOpen.ts";
 import { writeToFifo } from "./fifo.ts";
 import { refuseDocumentRequestsOffScheme, refuseNavigationAwayFromApp } from "./frameNavigation.ts";
 import { hyprlandSenderFor } from "./hyprland.ts";
-import { createResidency } from "./lifecycle.ts";
+import { createResidency, handleResidentClose, hideResidentWindow } from "./lifecycle.ts";
 import {
   createPickerHost,
   type OpenPickerWindow,
@@ -95,7 +96,7 @@ interface StartedWindow {
   readonly painted: Promise<void>;
 }
 
-function createWindow(): StartedWindow {
+function createWindow(onHide: () => void): StartedWindow {
   const window = new BrowserWindow(buildWindowOptions());
 
   // A previewed page may be loaded and may not go anywhere afterwards. The
@@ -130,9 +131,7 @@ function createWindow(): StartedWindow {
   // the ordinary route: `systemctl --user stop` would hang and only a SIGKILL
   // would end it, which is a worse defect than the one being fixed.
   window.on("close", (event) => {
-    if (!residency.shouldHideOnClose()) return;
-    event.preventDefault();
-    window.hide();
+    handleResidentClose(residency, window, event, onHide);
   });
 
   // Two facts, carried separately on purpose: the fragment is where this window
@@ -862,7 +861,8 @@ app.whenReady().then(async () => {
     process.env.SYMMETRIA_FM_REMOTE_CONFIG,
     (message) => console.error(`Home configuration: ${message}`),
   );
-  const { window, painted } = createWindow();
+  let cancelBrowseFileActions = () => {};
+  const { window, painted } = createWindow(() => cancelBrowseFileActions());
 
   // The renderer has no filesystem of its own, so this registry is the only
   // way it reaches one.
@@ -888,7 +888,9 @@ app.whenReady().then(async () => {
       operations,
       clipboard: hostClipboard,
       searchPool,
-      fileActions: fileActionService(),
+      fileActions: notifyingFileActions(fileActionService(), (title, body) => {
+        if (Notification.isSupported()) new Notification({ title, body }).show();
+      }),
     },
   );
 
@@ -901,6 +903,9 @@ app.whenReady().then(async () => {
   // event, which now never fires — the window is hidden rather than destroyed —
   // so leaving it there would have looked like cleanup that no longer ran.
   machineHost.bindRegistry(registry);
+  cancelBrowseFileActions = () => {
+    machineHost.cancelOwnerFileActions(transport.handleFor(window.webContents));
+  };
   window.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame) machineHost.closeOwner(transport.handleFor(window.webContents));
   });
@@ -924,7 +929,7 @@ app.whenReady().then(async () => {
   // half and becomes an importable package; a window method in it would be the
   // one thing an embedding host could not satisfy.
   ipcMain.handle(REQUEST_CHANNELS.hideWindow, () => {
-    if (!window.isDestroyed()) window.hide();
+    hideResidentWindow(window, cancelBrowseFileActions);
     return { ok: true, value: null };
   });
 

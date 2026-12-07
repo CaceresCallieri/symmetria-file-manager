@@ -8,6 +8,7 @@ import {
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -295,6 +296,126 @@ describe("desktop execution", () => {
   });
 });
 describe("real archive operations", () => {
+  it("extracts a sparse file that exceeds the former 1 GiB limit", async () => {
+    const size = 1024 ** 3 + 1;
+    const file = join(root, "payload");
+    await writeFile(file, "");
+    await truncate(file, size);
+    const archive = join(root, "large.tar");
+    await actionProcesses.run("bsdtar", ["--format=pax", "-cf", archive, "-C", root, "payload"]);
+
+    const [output] = await archiveAction(
+      actionProcesses,
+      request("extract", [archive]),
+      new AbortController().signal,
+    );
+    expect(output).toBe(join(root, "large"));
+    expect((await stat(join(root, "large", "payload"))).size).toBe(size);
+  });
+
+  it.each(["extract", "compress"] as const)(
+    "runs %s without byte, entry, or process timeout limits (100+ GiB sparse output)",
+    async (action) => {
+      const source = join(root, "huge.zip");
+      await writeFile(source, "placeholder");
+      const hugeSize = 105 * 1024 ** 3;
+      const destination = join(root, "huge-out.zip");
+      const seenTimeouts: Array<number | null | undefined> = [];
+      const processes: ActionProcesses = {
+        ...actionProcesses,
+        run: async (command, args, options) => {
+          if (!args.includes("-x") && !args.includes("-c"))
+            return actionProcesses.run(command, args, options);
+          seenTimeouts.push(options?.timeoutMs);
+          const workspace = args[args.indexOf("-C") + 1];
+          const archive = args[args.indexOf("-f") + 1];
+          if (!workspace || !archive) throw new Error("Missing archive arguments");
+          const target = action === "extract" ? join(workspace, "payload.bin") : archive;
+          await writeFile(target, "");
+          await truncate(target, hugeSize);
+          return "";
+        },
+      };
+      const [published] = await archiveAction(
+        processes,
+        request(action, [source], action === "compress" ? { destination } : {}),
+        new AbortController().signal,
+      );
+      expect(seenTimeouts).toEqual([null]);
+      expect(published).toBe(action === "extract" ? join(root, "huge") : destination);
+      const checked =
+        action === "extract" ? join(published ?? "", "payload.bin") : (published ?? "");
+      expect((await stat(checked)).size).toBe(hugeSize);
+    },
+  );
+
+  it("extracts archives with more than 20,000 entries", async () => {
+    const source = join(root, "many.zip");
+    await writeFile(source, "placeholder");
+    const entryCount = 20_005;
+    const processes: ActionProcesses = {
+      ...actionProcesses,
+      run: async (command, args, options) => {
+        if (!args.includes("-x")) return actionProcesses.run(command, args, options);
+        const workspace = args[args.indexOf("-C") + 1];
+        if (!workspace) throw new Error("Missing workspace");
+        const batch = 500;
+        for (let start = 0; start < entryCount; start += batch) {
+          const end = Math.min(start + batch, entryCount);
+          const writes: Array<Promise<void>> = [];
+          for (let i = start; i < end; i++) writes.push(writeFile(join(workspace, `f-${i}`), ""));
+          await Promise.all(writes);
+        }
+        return "";
+      },
+    };
+    const [output] = await archiveAction(
+      processes,
+      request("extract", [source]),
+      new AbortController().signal,
+    );
+    expect(output).toBe(join(root, "many"));
+    expect((await readdir(output ?? "")).length).toBe(entryCount);
+  });
+
+  it("keeps finite timeouts for bounded commands while allowing null timeout to complete", async () => {
+    await expect(
+      actionProcesses.run(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], {
+        timeoutMs: 60,
+      }),
+    ).rejects.toThrow("exceeded its time limit");
+    const output = await actionProcesses.run(
+      process.execPath,
+      ["-e", "setTimeout(() => process.stdout.write('done'), 120)"],
+      { timeoutMs: null },
+    );
+    expect(output).toBe("done");
+  });
+
+  it("rejects before publication when free space drops below 64 MiB after the last poll", async () => {
+    const source = join(root, "last-write.zip");
+    await writeFile(source, "placeholder");
+    let remaining = 256 * 1024 * 1024;
+    const processes: ActionProcesses = {
+      ...actionProcesses,
+      freeBytes: async () => remaining,
+      run: async (command, args, options) => {
+        if (!args.includes("-x")) return actionProcesses.run(command, args, options);
+        const workspace = args[args.indexOf("-C") + 1];
+        if (!workspace) throw new Error("Missing workspace");
+        await writeFile(join(workspace, "file.txt"), "payload");
+        // Drop below 64 MiB right before bsdtar exits (faster than the 100 ms poll).
+        remaining = 32 * 1024 * 1024;
+        return "";
+      },
+    };
+    await expect(
+      archiveAction(processes, request("extract", [source]), new AbortController().signal),
+    ).rejects.toThrow("Insufficient free space");
+    expect(await readdir(root)).not.toContain("last-write");
+    expect((await readdir(root)).filter((name) => name.startsWith(".symmetria"))).toEqual([]);
+  });
+
   it.each([
     { mode: 0o300, rootLink: false },
     { mode: 0o400, rootLink: false },

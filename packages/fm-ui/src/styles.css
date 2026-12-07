@@ -383,9 +383,13 @@ body {
 /* Inside the status bar now, not a row of its own — so no padding of its own
    either; the bar sets it once for everything it holds. */
 .pane-error {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   color: var(--destructive);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Overlays. Structure only; the palette arrives in phase 10. */
@@ -504,9 +508,17 @@ kbd {
   display: flex;
   gap: 8px;
   align-items: baseline;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.pane-message:not(:has(button)) {
+  display: block;
+  text-overflow: ellipsis;
 }
 
 /* Previews. Layout only; the syntax colours come from the generated theme. */
@@ -1695,4 +1707,69 @@ kbd {
 .desktop-properties dd {
   margin: 0 0 12px;
   overflow-wrap: anywhere;
+}
+
+.status-bar__activity {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+  align-items: center;
+  max-width: 55%;
+  min-width: max-content;
+  margin-inline-start: auto;
+}
+
+.status-bar__activity:has(.status-bar__activity-error) {
+  flex: 0 1 auto;
+  min-width: 64px;
+}
+
+.status-bar__spinner {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  aspect-ratio: 1;
+  border: 2px solid var(--dialog-border);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: file-activity-spin 850ms linear infinite;
+}
+
+@keyframes file-activity-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-bar__spinner {
+    animation: none;
+  }
+}
+
+.status-bar__activity button {
+  display: grid;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  place-items: center;
+  color: var(--muted-foreground);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  cursor: pointer;
+}
+
+.status-bar__activity button:hover {
+  background: var(--accent);
+}
+
+.status-bar__activity-error {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--destructive);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

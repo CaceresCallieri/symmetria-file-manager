@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { createResidency } from "../src/main/lifecycle.ts";
+import { createResidency, handleResidentClose, hideResidentWindow } from "../src/main/lifecycle.ts";
 
 /**
  * Whether the window may die.
@@ -50,5 +50,45 @@ describe("createResidency", () => {
     first.beginQuit();
 
     expect(second.shouldHideOnClose()).toBe(true);
+  });
+
+  it("cancels active work before hiding on both native close and hide IPC", () => {
+    const events: string[] = [];
+    const window = {
+      destroyed: false,
+      isDestroyed() {
+        return this.destroyed;
+      },
+      hide() {
+        events.push("hide");
+      },
+    };
+    const residency = createResidency();
+    const closeEvent = {
+      prevented: false,
+      preventDefault() {
+        this.prevented = true;
+        events.push("preventDefault");
+      },
+    };
+
+    handleResidentClose(residency, window, closeEvent, () => events.push("cancel"));
+    expect(closeEvent.prevented).toBe(true);
+    expect(events).toEqual(["preventDefault", "cancel", "hide"]);
+
+    events.length = 0;
+    hideResidentWindow(window, () => events.push("cancel"));
+    expect(events).toEqual(["cancel", "hide"]);
+
+    events.length = 0;
+    residency.beginQuit();
+    closeEvent.prevented = false;
+    handleResidentClose(residency, window, closeEvent, () => events.push("cancel"));
+    expect(closeEvent.prevented).toBe(false);
+    expect(events).toEqual([]);
+
+    window.destroyed = true;
+    hideResidentWindow(window, () => events.push("cancel"));
+    expect(events).toEqual([]);
   });
 });

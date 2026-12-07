@@ -14,8 +14,8 @@ import { type ActionRequest, archiveStem, mutationPaths } from "@symmetria/fm-co
 import { isAncestorPath } from "@symmetria/fm-core/overview/model";
 import { type ActionProcesses, requireTool } from "./process.ts";
 
-const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
-const MAX_ARCHIVE_ENTRIES = 20_000;
+const MIN_FREE_BYTES = 64 * 1024 * 1024;
+
 async function requireAbsent(path: string): Promise<void> {
   if (
     await lstat(path).then(
@@ -25,61 +25,28 @@ async function requireAbsent(path: string): Promise<void> {
   )
     throw new Error(`Destination already exists: ${path}`);
 }
-async function inspectTree(root: string, validate: boolean): Promise<void> {
-  const totals = { entries: 0, bytes: 0 };
+async function inspectTree(root: string, signal: AbortSignal): Promise<void> {
   const directories = [root];
   while (directories.length) {
     const directory = directories.pop();
-    if (directory) directories.push(...(await inspectDirectory(directory, root, validate, totals)));
+    if (!directory) continue;
+    // Fail on unreadable directories. They can hide links outside the stage.
+    for (const name of await inspectContent(readdir(directory))) {
+      signal.throwIfAborted();
+      const path = join(directory, name);
+      const info = await inspectContent(lstat(path));
+      if (info.isDirectory()) directories.push(path);
+      else if (info.isSymbolicLink()) await validateLink(path, root);
+      else if (!info.isFile()) throw new Error("Archive contains a special file.");
+    }
   }
 }
-function inspectContent<T>(inspection: Promise<T>, validate: true): Promise<T>;
-function inspectContent<T>(inspection: Promise<T>, validate: boolean): Promise<T | null>;
-async function inspectContent<T>(inspection: Promise<T>, validate: boolean): Promise<T | null> {
+async function inspectContent<T>(inspection: Promise<T>): Promise<T> {
   try {
     return await inspection;
   } catch (cause) {
-    if (validate)
-      throw new Error("Archive contains content that cannot be inspected safely.", { cause });
-    return null;
+    throw new Error("Archive contains content that cannot be inspected safely.", { cause });
   }
-}
-async function inspectDirectory(
-  directory: string,
-  root: string,
-  validate: boolean,
-  totals: { entries: number; bytes: number },
-): Promise<string[]> {
-  const children: string[] = [];
-  // Only the live quota monitor tolerates entries changing during extraction.
-  // Final validation must fail on unreadable folders; treating them as empty
-  // published escaping links hidden behind mode 0300 or 0400 directories.
-  const names = (await inspectContent(readdir(directory), validate)) ?? [];
-  for (const name of names) {
-    const path = join(directory, name);
-    const info = await inspectContent(lstat(path), validate);
-    if (!info) continue;
-    totals.entries += 1;
-    totals.bytes += info.size;
-    if (totals.entries > MAX_ARCHIVE_ENTRIES || totals.bytes > MAX_ARCHIVE_BYTES)
-      throw new Error("Archive exceeds the limit of 20,000 entries or 1 GiB.");
-    if (info.isDirectory()) children.push(path);
-    else await validateEntry(path, info, root, validate);
-  }
-  return children;
-}
-async function validateEntry(
-  path: string,
-  info: Awaited<ReturnType<typeof lstat>>,
-  root: string,
-  validate: boolean,
-) {
-  if (!info.isSymbolicLink()) {
-    if (!info.isFile()) throw new Error("Archive contains a special file.");
-    return;
-  }
-  if (!validate) return;
-  await validateLink(path, root);
 }
 
 interface LinkWalk {
@@ -115,20 +82,18 @@ async function advanceLink(root: string, component: string, walk: LinkWalk): Pro
       if (cause.code === "ENOENT" || cause.code === "ENOTDIR") return null;
       throw cause;
     }),
-    true,
   );
-  if (info?.isSymbolicLink())
-    followLink(root, await inspectContent(readlink(candidate), true), walk);
+  if (info?.isSymbolicLink()) followLink(root, await inspectContent(readlink(candidate)), walk);
   else walk.location = candidate;
 }
 async function validateLink(path: string, root: string): Promise<void> {
-  const canonicalRoot = await inspectContent(realpath(root), true);
+  const canonicalRoot = await inspectContent(realpath(root));
   const walk: LinkWalk = {
-    location: await inspectContent(realpath(dirname(path)), true),
+    location: await inspectContent(realpath(dirname(path))),
     remaining: [],
     depth: 0,
   };
-  followLink(canonicalRoot, await inspectContent(readlink(path), true), walk);
+  followLink(canonicalRoot, await inspectContent(readlink(path)), walk);
   // Kernel resolution applies .. after following the preceding symlink.
   // Text-only normalization accepted s -> . plus l -> s/../outside.
   while (walk.remaining.length) {
@@ -137,46 +102,50 @@ async function validateLink(path: string, root: string): Promise<void> {
   }
 }
 
-async function boundedArchive(
+async function availableBytes(processes: ActionProcesses, workspace: string): Promise<number> {
+  if (processes.freeBytes) return processes.freeBytes(workspace);
+  const disk = await statfs(workspace);
+  return disk.bavail * disk.bsize;
+}
+async function requireDiskSpace(processes: ActionProcesses, workspace: string): Promise<void> {
+  if ((await availableBytes(processes, workspace)) < MIN_FREE_BYTES)
+    throw new Error("Insufficient free space for this archive.");
+}
+async function runArchive(
   processes: ActionProcesses,
   args: readonly string[],
   workspace: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const quota = new AbortController();
-  let violation: Error | null = null;
-  let checking = false;
-  const check = async () => {
-    if (checking) return;
-    checking = true;
-    try {
-      await inspectTree(workspace, false);
-      const disk = await statfs(workspace);
-      if (disk.bavail * disk.bsize < 64 * 1024 * 1024)
-        throw new Error("Insufficient free space for this archive.");
-    } catch (cause) {
-      violation = cause instanceof Error ? cause : new Error(String(cause));
-      quota.abort();
-    } finally {
-      checking = false;
-    }
-  };
+  signal.throwIfAborted();
+  const tool = await requireTool(processes, "bsdtar");
+  await requireDiskSpace(processes, workspace);
+  const diskGuard = new AbortController();
+  let check: Promise<void> | undefined;
   const timer = setInterval(() => {
-    void check();
+    check ??= requireDiskSpace(processes, workspace)
+      .catch((cause: unknown) => diskGuard.abort(cause))
+      .finally(() => {
+        check = undefined;
+      });
   }, 100);
-  try {
-    await processes.run(await requireTool(processes, "bsdtar"), args, {
-      signal: AbortSignal.any([signal, quota.signal]),
+  await processes
+    .run(tool, args, {
+      signal: AbortSignal.any([signal, diskGuard.signal]),
+      timeoutMs: null,
+    })
+    .finally(async () => {
+      clearInterval(timer);
+      await check;
+    })
+    .catch((cause: unknown) => {
+      diskGuard.signal.throwIfAborted();
+      throw cause;
     });
-    if (violation) throw violation;
-    signal.throwIfAborted();
-    await inspectTree(workspace, true);
-  } catch (cause) {
-    if (violation) throw violation;
-    throw cause;
-  } finally {
-    clearInterval(timer);
-  }
+  diskGuard.signal.throwIfAborted();
+  signal.throwIfAborted();
+  // Catch writes that landed after the final 100 ms poll before publishing.
+  await requireDiskSpace(processes, workspace);
 }
 async function publishStaged(
   processes: ActionProcesses,
@@ -235,7 +204,7 @@ async function extractOne(
   const workspace = await mkdtemp(join(directory, ".symmetria-extract-"));
   try {
     // Do not pass -P: libarchive's default rejects traversal and symlink escapes.
-    await boundedArchive(
+    await runArchive(
       processes,
       [
         "-x",
@@ -250,6 +219,7 @@ async function extractOne(
       workspace,
       signal,
     );
+    await inspectTree(workspace, signal);
     await chmod(workspace, 0o777 & ~process.umask());
     await publishStaged(processes, workspace, destination, signal);
     return destination;
@@ -289,7 +259,7 @@ async function compress(
   const temporary = join(workspace, "archive");
   try {
     const sources = paths.flatMap((path) => ["-C", dirname(path), `./${basename(path)}`]);
-    await boundedArchive(
+    await runArchive(
       processes,
       ["-c", "-f", temporary, ...compressionOptions(request.format), ...sources],
       workspace,

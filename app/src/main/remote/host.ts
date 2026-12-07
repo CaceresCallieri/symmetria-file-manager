@@ -110,6 +110,11 @@ export class MachineHost {
     for (const [id, context] of this.contexts)
       if (context.owner === owner) this.close({ id }, owner);
   }
+  cancelOwnerFileActions(owner: SenderHandle): void {
+    this.registry?.cancelFileActions(owner);
+    for (const context of this.contexts.values())
+      if (context.owner === owner) this.registry?.cancelFileActions(context.sender);
+  }
   dispose(): void {
     for (const context of [...this.contexts.values()]) this.closeOwner(context.owner);
   }
